@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 from scipy.cluster.hierarchy import dendrogram, fcluster, linkage
 from scipy.linalg import eigh
+from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import pdist, squareform
 from sklearn.cluster import DBSCAN
 from sklearn.decomposition import PCA
@@ -132,6 +133,28 @@ def elbow_point(ks, values):
     return int(ks[np.argmax(d)])
 
 
+def knee_index(y):
+    """
+    Didėjančios (išrikiuotos) kreivės y alkūnės indeksas: alkūnė yra po tiese tarp pirmo ir
+    paskutinio taško, todėl normuotose koordinatėse imamas taškas, kuriam x - y didžiausias.
+    """
+    x = np.arange(len(y))
+    xn, yn = x / x[-1], (y - y[0]) / (y[-1] - y[0])
+    return int(np.argmax(xn - yn))
+
+
+def knee_eps(D, min_samples, frac=0.99):
+    """
+    DBSCAN eps pagal k-distance kreivės alkūnę (kelio metodas).
+    D – atstumų matrica, min_samples – kaimynų skaičius (pats taškas įskaičiuojamas, kaip sklearn
+    DBSCAN). Alkūnė ieškoma frac dalyje objektų (be didžiausių atstumų, kurie suspaudžia kreivę).
+    Grąžina (eps, surikiuoti atstumai iki min_samples-ojo kaimyno).
+    """
+    k_dist = np.sort(np.partition(D, min_samples - 1, axis=1)[:, min_samples - 1])
+    y = k_dist[:int(np.ceil(len(k_dist) * frac))]
+    return float(y[knee_index(y)]), k_dist
+
+
 def find_optimal_k(df, k_max=None, random_state=0, min_samples=None, dbscan_eps=None,
                    out_dir='exports/k_parinkimas'):
     """
@@ -242,10 +265,7 @@ def plot_k_distance(k_dist, min_samples, out_dir='exports/k_parinkimas'):
     for ax, frac in zip(axes, [1.0, 0.99]):
         y = k_dist[:int(np.ceil(len(k_dist) * frac))]
         x = np.arange(len(y))
-        # Didėjančios kreivės alkūnė yra po tiese tarp pirmo ir paskutinio taško:
-        # normuotose koordinatėse imamas taškas, kuriam x - y didžiausias
-        xn, yn = x / x[-1], (y - y[0]) / (y[-1] - y[0])
-        i_best = int(np.argmax(xn - yn))
+        i_best = knee_index(y)
         e = float(y[i_best])
         eps[f'{frac:.0%}'] = e
         ax.plot(x, y, linewidth=1.2)
@@ -317,18 +337,31 @@ def draw_clusters(ax, Z, labels, title, xlabel, ylabel, centers=None, outliers=N
     bet kryželiu ('x'), kiti objektai – tašku.
     """
     labels = np.asarray(labels)
-    clusters = np.unique(labels)
-    sizes = {int(c): int((labels == c).sum()) for c in clusters}
+    sizes = {int(c): int((labels == c).sum()) for c in np.unique(labels)}
     print(f"{title} – klasterių dydžiai:", sizes)
 
     out = np.asarray(outliers, dtype=bool) if outliers is not None else np.zeros(len(labels), bool)
+    # DBSCAN triukšmo taškai (žymė -1) piešiami pilkai, klasteriai – spalvomis
+    noise = labels == -1
+    if noise.any():
+        ax.scatter(Z[noise & ~out, 0], Z[noise & ~out, 1], s=6, alpha=0.5, color='lightgrey',
+                   label=f"Triukšmas (n={int(noise.sum())})")
+        ax.scatter(Z[noise & out, 0], Z[noise & out, 1], s=14, alpha=0.8, color='grey',
+                   marker='x', linewidths=0.7)
+    clusters = [c for c in np.unique(labels) if c != -1]
+    # legendoje – tik max_legend didžiausių klasterių (DBSCAN gali rasti dešimtis mažų klasterių)
+    max_legend = 8
+    in_legend = set(sorted(clusters, key=lambda c: -sizes[c])[:max_legend])
     for i, c in enumerate(clusters):
         color = f"C{i % 10}"
         m = labels == c
         ax.scatter(Z[m & ~out, 0], Z[m & ~out, 1], s=6, alpha=0.6, color=color,
-                   label=f"Klasteris {c} (n={sizes[c]})")
+                   label=f"Klasteris {c} (n={sizes[c]})" if c in in_legend else '_nolegend_')
         ax.scatter(Z[m & out, 0], Z[m & out, 1], s=14, alpha=0.8, color=color,
                    marker='x', linewidths=0.7)
+    if len(clusters) > max_legend:
+        ax.scatter([], [], s=6, color='white',
+                   label=f"+ dar {len(clusters) - max_legend} mažesnių klasterių")
     if out.any():
         ax.scatter([], [], s=14, color='black', marker='x',
                    label=f"Išskirtys (n={int(out.sum())})")
@@ -594,6 +627,128 @@ def agnes_original_space(df, y, k=2, methods=('single', 'complete', 'average', '
     return tab
 
 
+def dbscan_run(X, D, y, min_samples, eps=None, name='DBSCAN', outliers=None):
+    """
+    Vienas DBSCAN paleidimas iš atstumų matricos D (X – erdvė vidiniams matams).
+    Jei eps nenurodytas, jis parenkamas kelio metodu (knee_eps) iš tos pačios matricos.
+    Grąžina (žymės, matų žodynas, papildomi lentelės stulpeliai): min_samples, eps,
+    klasterių ir triukšmo taškų skaičius, triukšmo dalis, klasterių dydžiai ir – jei pateikta
+    išskirčių kaukė – kiek triukšmo taškų yra išskirtys.
+    """
+    e = knee_eps(D, min_samples)[0] if eps is None else eps
+    labels = DBSCAN(eps=e, min_samples=min_samples, metric='precomputed').fit_predict(D)
+    res = evaluate_clustering(X, labels, y, f"{name} (min_samples={min_samples}, eps={e:.4g})", D=D)
+    noise = labels == -1
+    sizes = sorted(np.bincount(labels[~noise]).tolist(), reverse=True) if (~noise).any() else []
+    extra = {'min_samples': min_samples, 'eps': round(e, 4), 'klasteriai': res['klasteriai'],
+             'triukšmas': res['triukšmas'], 'triukšmo dalis %': round(100 * noise.mean(), 2),
+             'klasterių dydžiai': ', '.join(map(str, sizes))}
+    if outliers is not None:
+        extra['triukšme išskirčių'] = int((noise & np.asarray(outliers, dtype=bool)).sum())
+    return labels, res, extra
+
+
+def dbscan_original_space(df, y, min_samples_list=(5, 14, 28, 56), metrics=('euclidean', 'cityblock'),
+                          perplexity=30, random_state=0, outliers=None,
+                          out_dir='exports/klasterizavimas_pradineje_erdveje'):
+    """
+    DBSCAN parametrų analizė pradinėje (Robust Scaling) erdvėje.
+    Tiriami min_samples (kaimynų skaičius) ir atstumo matas (Euklido, Manhattan); kiekvienam
+    deriniui eps parenkamas kelio metodu iš to paties atstumo k-distance kreivės.
+    Sukuriami paveikslai:
+      - dbscan_k_distance.png – k-distance kreivės visiems min_samples (po vieną grafiką atstumui),
+      - dbscan_pca.png ir dbscan_tsne.png – klasteriai (eilutės – atstumai, stulpeliai – min_samples);
+        t-SNE skaičiuojamas iš to paties atstumo matricos, kuria klasterizuota.
+    Matai išsaugomi {out_dir}/dbscan_matai.csv.
+    """
+    X = robust_scale(df, list(df.columns)).values
+    Z_pca, xl, yl = pca_embedding(X, random_state)
+
+    rows, pca_panels, tsne_panels = [], [], []
+    fig, axes = plt.subplots(1, len(metrics), figsize=(6.5 * len(metrics), 4.5), squeeze=False)
+    for ax, metric in zip(axes.flat, metrics):
+        mname = METRIC_NAMES.get(metric, metric)
+        D = squareform(pdist(X, metric=metric))
+        Z_tsne = tsne_embedding(D, perplexity, random_state)
+        for i, ms in enumerate(min_samples_list):
+            eps, k_dist = knee_eps(D, ms)
+            labels, res, extra = dbscan_run(X, D, y, ms, eps, f"DBSCAN ({mname})", outliers)
+            rows.append(metric_table_row(mname, res, extra))
+            common = dict(labels=labels, title=f"{mname}, min_samples={ms}, eps={eps:.3g}",
+                          outliers=outliers)
+            pca_panels.append(dict(Z=Z_pca, xlabel=xl, ylabel=yl, **common))
+            tsne_panels.append(dict(Z=Z_tsne, xlabel='t-SNE 1', ylabel='t-SNE 2', **common))
+
+            k99 = k_dist[:int(np.ceil(len(k_dist) * 0.99))]
+            ax.plot(k99, linewidth=1.2, color=f"C{i}", label=f"min_samples={ms} (eps≈{eps:.3g})")
+            ax.axhline(eps, color=f"C{i}", linestyle='--', linewidth=0.8)
+        ax.set_title(f"{mname} atstumas (99 % objektų)")
+        ax.set_xlabel('Objektai (surikiuoti pagal atstumą)')
+        ax.set_ylabel('Atstumas iki min_samples-ojo kaimyno')
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=8)
+    fig.suptitle("DBSCAN eps parinkimas kelio metodu (punktyras – parinktas eps)")
+    fig.tight_layout()
+    os.makedirs(out_dir, exist_ok=True)
+    fig.savefig(f"{out_dir}/dbscan_k_distance.png", dpi=150)
+    plt.close(fig)
+
+    plot_panels(pca_panels, "DBSCAN klasteriai PCA erdvėje (eilutės – atstumai, stulpeliai – min_samples)",
+                f"{out_dir}/dbscan_pca.png", ncols=len(min_samples_list))
+    plot_panels(tsne_panels, f"DBSCAN klasteriai t-SNE erdvėje (perplexity={perplexity})",
+                f"{out_dir}/dbscan_tsne.png", ncols=len(min_samples_list))
+
+    tab = pd.DataFrame(rows)
+    tab.to_csv(f"{out_dir}/dbscan_matai.csv", index=False)
+    print(tab.round(4).to_string(index=False))
+    return tab
+
+
+def dbscan_eps_scan(df, min_samples=28, metric='euclidean', factors=np.linspace(0.5, 2.0, 31),
+                    out_dir='exports/klasterizavimas_pradineje_erdveje'):
+    """
+    Kaip DBSCAN rezultatas priklauso nuo spindulio eps: min_samples fiksuotas, eps keičiamas
+    nuo 0,5 iki 2 kelio metodu parinkto eps. Kiekvienam eps fiksuojamas klasterių skaičius,
+    triukšmo dalis ir antrojo pagal dydį klasterio dydis (ar atsiranda antra didelė grupė).
+    Išsaugo {out_dir}/dbscan_eps_skenavimas.csv ir .png.
+    """
+    X = robust_scale(df, list(df.columns)).values
+    D = squareform(pdist(X, metric=metric))
+    eps0 = knee_eps(D, min_samples)[0]
+
+    rows = []
+    for f in factors:
+        labels = DBSCAN(eps=eps0 * f, min_samples=min_samples, metric='precomputed').fit_predict(D)
+        noise = labels == -1
+        sizes = sorted(np.bincount(labels[~noise]).tolist(), reverse=True) if (~noise).any() else []
+        rows.append({'eps / eps_kelio': round(f, 3), 'eps': round(eps0 * f, 4),
+                     'klasteriai': len(sizes), 'triukšmo dalis %': round(100 * noise.mean(), 2),
+                     'didžiausias klasteris': sizes[0] if sizes else 0,
+                     'antras klasteris': sizes[1] if len(sizes) > 1 else 0})
+    tab = pd.DataFrame(rows)
+
+    fig, ax1 = plt.subplots(figsize=(8, 4.5))
+    ax1.plot(tab['eps'], tab['klasteriai'], 'o-', markersize=3, color='C0', label='Klasterių skaičius')
+    ax1.set_xlabel('eps')
+    ax1.set_ylabel('Klasterių skaičius', color='C0')
+    ax2 = ax1.twinx()
+    ax2.plot(tab['eps'], tab['triukšmo dalis %'], 's-', markersize=3, color='C1', label='Triukšmas, %')
+    ax2.set_ylabel('Triukšmo dalis, %', color='C1')
+    ax1.axvline(eps0, color='red', linestyle='--', linewidth=1, label=f"Kelio eps≈{eps0:.3g}")
+    ax1.grid(alpha=0.3)
+    lines = ax1.get_legend_handles_labels()[0] + ax2.get_legend_handles_labels()[0]
+    ax1.legend(lines, [l.get_label() for l in lines], fontsize=8, loc='upper right')
+    ax1.set_title(f"DBSCAN: eps įtaka (min_samples={min_samples}, {METRIC_NAMES.get(metric, metric)} atstumas)")
+    fig.tight_layout()
+    os.makedirs(out_dir, exist_ok=True)
+    fig.savefig(f"{out_dir}/dbscan_eps_skenavimas.png", dpi=150)
+    plt.close(fig)
+
+    tab.to_csv(f"{out_dir}/dbscan_eps_skenavimas.csv", index=False)
+    print(tab.to_string(index=False))
+    return tab
+
+
 # ==============================================================================
 # 4. KLASTERIŲ STABILUMO EKSPERIMENTAS
 # ==============================================================================
@@ -631,14 +786,7 @@ def cluster_stability(df, algorithm='kmedoids', k=2, n_runs=10, frac=0.8,
             X = robust_scale(df_sub, list(df_sub.columns)).values
             D = euclidean_matrix(X)
             ms = min_samples if min_samples is not None else 2 * X.shape[1]
-            if eps is None:
-                k_dist = np.sort(np.partition(D, ms - 1, axis=1)[:, ms - 1])
-                y_kd = k_dist[:int(np.ceil(len(k_dist) * 0.99))]
-                xn = np.arange(len(y_kd)) / (len(y_kd) - 1)
-                yn = (y_kd - y_kd[0]) / (y_kd[-1] - y_kd[0])
-                e = float(y_kd[int(np.argmax(xn - yn))])
-            else:
-                e = eps
+            e = knee_eps(D, ms)[0] if eps is None else eps
             labels = DBSCAN(eps=e, min_samples=ms, metric='precomputed').fit_predict(D)
             alg_title = f"DBSCAN stabilumas originalioje erdvėje\n(min_samples={ms}"
         else:
@@ -738,6 +886,17 @@ def agnes_stability(df, k=2, n_runs=10, frac=0.8, method='ward', compare=None,
                     out_dir='exports/stabilumas'):
     return cluster_stability(df, algorithm='agnes', k=k, n_runs=n_runs, frac=frac,
                              method=method, compare=compare, out_dir=out_dir)
+
+
+def dbscan_stability(df, min_samples=28, n_runs=10, frac=0.8, compare=None,
+                     out_dir='exports/stabilumas'):
+    """
+    DBSCAN stabilumas (Euklido atstumas): kiekvienai 80 % imčiai eps parenkamas iš naujo
+    kelio metodu, nes ir mastelis skaičiuojamas iš naujo. Triukšmo taškai lyginami kaip
+    atskira grupė, todėl esant vienam klasteriui ARI parodo, ar sutampa triukšmo taškai.
+    """
+    return cluster_stability(df, algorithm='dbscan', n_runs=n_runs, frac=frac,
+                             min_samples=min_samples, compare=compare, out_dir=out_dir)
 
 
 # ==============================================================================
@@ -949,9 +1108,367 @@ def kmedoids_comparison(df, y, k=2, configs=KMEDOIDS_COMPARISON, perplexity=30, 
     return tab
 
 
+def agnes_reduced_space(df, y, d=12, k=2, method='pca',
+                        linkage_methods=('single', 'complete', 'average', 'ward'),
+                        perplexity=30, random_state=0, outliers=None,
+                        out_dir='exports/klasterizavimas_sumazintoje_erdveje'):
+    """AGNES klasterizavimas sumažintos dimensijos erdvėje (PCA arba t-SNE iki d dimensijų)."""
+    mname_red = REDUCTION_NAMES[method]
+    if method == 'pca':
+        Xr, evr = pca_reduce(df, d, random_state)
+        var = float(evr.sum())
+        print(f"PCA iki d={d}: paaiškinta dispersija {var * 100:.1f} %")
+        Z = Xr[:, :2]
+        xl, yl = f"PC1 ({evr[0] * 100:.1f} %)", f"PC2 ({evr[1] * 100:.1f} %)"
+        extra = {'paaiškinta dispersija, %': round(var * 100, 2)}
+        subtitle = f"k={k}, PCA d={d}, {var * 100:.1f} % dispersijos"
+    elif method == 'tsne':
+        Xr, kl = tsne_reduce(df, d, perplexity, random_state)
+        Z = Xr if d == 2 else tsne_reduce(df, 2, perplexity, random_state)[0]
+        xl, yl = 't-SNE 1', 't-SNE 2'
+        extra = {'KL divergencija': round(kl, 4)}
+        subtitle = f"k={k}, t-SNE d={d}, perplexity={perplexity}"
+        if d != 2:
+            subtitle += ", rodoma 2D t-SNE žemėlapyje"
+    else:
+        raise ValueError(f"Nežinomas dimensijos mažinimo metodas: {method}")
+
+    d_vec = pdist(Xr, metric='euclidean')
+    D = squareform(d_vec)
+    skip = ('modelis', 'klasteriai', 'triukšmas')
+
+    rows, panels = [], []
+    for lmethod in linkage_methods:
+        Z_link = linkage(d_vec, method=lmethod)
+        labels = fcluster(Z_link, t=k, criterion='maxclust') - 1
+        row = evaluate_clustering(Xr, labels, y,
+                                  f"AGNES (k={k}, {mname_red} d={d}, {lmethod})", D=D)
+        rows.append({'Jungimo būdas': lmethod, **extra,
+                     **{key: v for key, v in row.items() if key not in skip}})
+        panels.append(dict(Z=Z, labels=labels, title=f"{lmethod} jungimas",
+                           xlabel=xl, ylabel=yl, outliers=outliers))
+
+    name = f"agnes_k{k}_{method}_d{d}"
+    plot_panels(panels, f"AGNES klasteriai sumažintoje erdvėje, {mname_red} vizualizacija "
+                        f"({subtitle})", f"{out_dir}/{name}.png", ncols=2)
+
+    tab = pd.DataFrame(rows)
+    os.makedirs(out_dir, exist_ok=True)
+    tab.to_csv(f"{out_dir}/{name}_matai.csv", index=False)
+    print(tab.round(4).to_string(index=False))
+    return tab
+
+
+AGNES_COMPARISON = (('original', None, 'ward'),
+                    ('pca', 12, 'ward'),
+                    ('pca', 2, 'ward'),
+                    ('tsne', 12, 'ward'),
+                    ('tsne', 2, 'ward'))
+
+
+def agnes_comparison(df, y, k=2, configs=AGNES_COMPARISON, perplexity=30, random_state=0,
+                     outliers=None, out_dir='exports/klasterizavimas_sumazintoje_erdveje'):
+    """AGNES rezultatų palyginimas pradinėje ir sumažintose erdvėse."""
+    cache_dir = f"{out_dir}/tsne_cache"
+    skip = ('modelis', 'klasteriai', 'triukšmas')
+    rows, pca_panels, tsne_panels = [], [], []
+    for method, d, lmethod in configs:
+        if method == 'original':
+            space = 'Pradinė erdvė'
+            X, D, labels = agnes_cluster(df, k, method=lmethod)
+        else:
+            space = f"{REDUCTION_NAMES[method]} d={d}"
+            if method == 'pca':
+                X, evr = pca_reduce(df, d, random_state)
+            else:
+                X, _ = tsne_reduce(df, d, perplexity, random_state, cache_dir=cache_dir)
+            d_vec = pdist(X, metric='euclidean')
+            D = squareform(d_vec)
+            labels = fcluster(linkage(d_vec, method=lmethod), t=k, criterion='maxclust') - 1
+
+        row = evaluate_clustering(X, labels, y, f"AGNES (k={k}, {space}, {lmethod})", D=D)
+        rows.append({'Erdvė': space, 'Jungimo būdas': lmethod,
+                     **{key: v for key, v in row.items() if key not in skip}})
+        common = dict(labels=labels, title=f"{space}, {lmethod} jungimas", outliers=outliers)
+
+        if method == 'original':
+            Z, xl, yl = pca_embedding(X, random_state)
+            pca_panels.append(dict(Z=Z, xlabel=xl, ylabel=yl, **common))
+            tsne_panels.append(dict(Z=tsne_embedding(D, perplexity, random_state, cache_dir=cache_dir),
+                                    xlabel='t-SNE 1', ylabel='t-SNE 2', **common))
+        elif method == 'pca':
+            pca_panels.append(dict(Z=X[:, :2], xlabel=f"PC1 ({evr[0] * 100:.1f} %)",
+                                   ylabel=f"PC2 ({evr[1] * 100:.1f} %)", **common))
+        else:
+            Z = X if d == 2 else tsne_reduce(df, 2, perplexity, random_state, cache_dir=cache_dir)[0]
+            tsne_panels.append(dict(Z=Z, xlabel='t-SNE 1', ylabel='t-SNE 2', **common))
+
+    plot_panels(pca_panels + tsne_panels,
+                f"AGNES (k={k}) palyginimas: viršuje – PCA, apačioje – t-SNE "
+                f"(perplexity={perplexity})",
+                f"{out_dir}/agnes_k{k}_palyginimas.png", ncols=len(pca_panels))
+
+    tab = pd.DataFrame(rows)
+    os.makedirs(out_dir, exist_ok=True)
+    tab.to_csv(f"{out_dir}/agnes_k{k}_palyginimas_matai.csv", index=False)
+    print(tab.round(4).to_string(index=False))
+    return tab
+
+
+def dbscan_reduced_space(df, y, d=12, method='pca', min_samples_list=(5, 14, 28, 56),
+                         perplexity=30, random_state=0, outliers=None,
+                         out_dir='exports/klasterizavimas_sumazintoje_erdveje'):
+    """
+    DBSCAN parametrų analizė sumažintos dimensijos erdvėje (Robust Scaling + PCA arba t-SNE
+    iki d dimensijų), Euklido atstumas. Kiekvienam min_samples eps parenkamas kelio metodu
+    iš sumažintos erdvės k-distance kreivės.
+    Vizualizacija – kaip kmedoids_reduced_space: PCA – PC1/PC2, t-SNE – 2D t-SNE žemėlapis.
+    Išsaugo {out_dir}/dbscan_{method}_d{d}.png, ..._k_distance.png ir ..._matai.csv.
+    """
+    mname_red = REDUCTION_NAMES[method]
+    if method == 'pca':
+        Xr, evr = pca_reduce(df, d, random_state)
+        var = float(evr.sum())
+        Z = Xr[:, :2]
+        xl, yl = f"PC1 ({evr[0] * 100:.1f} %)", f"PC2 ({evr[1] * 100:.1f} %)"
+        extra0 = {'paaiškinta dispersija, %': round(var * 100, 2)}
+        subtitle = f"PCA d={d}, {var * 100:.1f} % dispersijos"
+    elif method == 'tsne':
+        Xr, kl = tsne_reduce(df, d, perplexity, random_state)
+        Z = Xr if d == 2 else tsne_reduce(df, 2, perplexity, random_state)[0]
+        xl, yl = 't-SNE 1', 't-SNE 2'
+        extra0 = {'KL divergencija': round(kl, 4)}
+        subtitle = f"t-SNE d={d}, perplexity={perplexity}"
+        if d != 2:
+            subtitle += ", rodoma 2D t-SNE žemėlapyje"
+    else:
+        raise ValueError(f"Nežinomas dimensijos mažinimo metodas: {method}")
+
+    D = euclidean_matrix(Xr)
+    rows, panels = [], []
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    for i, ms in enumerate(min_samples_list):
+        eps, k_dist = knee_eps(D, ms)
+        labels, res, extra = dbscan_run(Xr, D, y, ms, eps, f"DBSCAN ({mname_red} d={d})", outliers)
+        rows.append(metric_table_row('Euklido', res, {**extra0, **extra}))
+        panels.append(dict(Z=Z, labels=labels, title=f"min_samples={ms}, eps={eps:.3g}",
+                           xlabel=xl, ylabel=yl, outliers=outliers))
+        k99 = k_dist[:int(np.ceil(len(k_dist) * 0.99))]
+        ax.plot(k99, linewidth=1.2, color=f"C{i}", label=f"min_samples={ms} (eps≈{eps:.3g})")
+        ax.axhline(eps, color=f"C{i}", linestyle='--', linewidth=0.8)
+    ax.set_title(f"DBSCAN eps parinkimas ({subtitle}, 99 % objektų)")
+    ax.set_xlabel('Objektai (surikiuoti pagal atstumą)')
+    ax.set_ylabel('Atstumas iki min_samples-ojo kaimyno')
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    name = f"dbscan_{method}_d{d}"
+    os.makedirs(out_dir, exist_ok=True)
+    fig.savefig(f"{out_dir}/{name}_k_distance.png", dpi=150)
+    plt.close(fig)
+
+    plot_panels(panels, f"DBSCAN klasteriai sumažintoje erdvėje, {mname_red} vizualizacija ({subtitle})",
+                f"{out_dir}/{name}.png", ncols=len(min_samples_list))
+
+    tab = pd.DataFrame(rows)
+    tab.to_csv(f"{out_dir}/{name}_matai.csv", index=False)
+    print(tab.round(4).to_string(index=False))
+    return tab
+
+
 # ==============================================================================
-# 6. SKIRTINGŲ klasterizavimo algoritmų rezultatų palyginimas 
+# 6. Klasterizavimo algoritmų rezultatų palyginimas
 # ==============================================================================
+# Kiekvienos erdvės parametrai, parinkti 3 ir 5 skyrių parametrų analizėje:
+# k-medoids – atstumas, AGNES – visur ward jungimas (Euklido), DBSCAN – min_samples
+# (Euklido atstumas, eps kelio metodu). Pradinė erdvė turi būti pirma – ji yra atskaita.
+COMPARISON_SPACES = (('original', None, {'kmedoids': 'cityblock', 'dbscan': 28}),
+                     ('pca', 12, {'kmedoids': 'euclidean', 'dbscan': 28}),
+                     ('pca', 2, {'kmedoids': 'cityblock', 'dbscan': 28}),
+                     ('tsne', 12, {'kmedoids': 'euclidean', 'dbscan': 28}),
+                     ('tsne', 2, {'kmedoids': 'euclidean', 'dbscan': 56}))
+ALGORITHM_NAMES = {'kmedoids': 'k-medoids', 'agnes': 'AGNES (ward)', 'dbscan': 'DBSCAN'}
+
+
+def matched_points(a, b):
+    """
+    Sutampančių taškų skaičius tarp dviejų suskirstymų: klasteriai suporuojami (Vengrų
+    algoritmu pagal sankirtų lentelę) taip, kad bendrų objektų būtų daugiausia.
+    DBSCAN triukšmas laikomas atskira grupe. Grąžina (sutampančių taškų skaičius, dalis).
+    """
+    ct = pd.crosstab(np.asarray(a), np.asarray(b)).values
+    r, c = linear_sum_assignment(-ct)
+    m = int(ct[r, c].sum())
+    return m, m / len(a)
+
+
+def cluster_in_space(X, algorithm, k=2, metric='euclidean', min_samples=28, random_state=0):
+    """
+    Vieno algoritmo klasterizavimas erdvėje X (jau paruoštoje: Robust Scaling arba sumažintoje).
+    Grąžina (žymės, atstumų matrica silueto skaičiavimui, parametrų aprašas).
+    """
+    if algorithm == 'kmedoids':
+        D = squareform(pdist(X, metric=metric))
+        labels = np.asarray(kmedoids.fasterpam(D, k, random_state=random_state).labels)
+        params = f"k={k}, {METRIC_NAMES.get(metric, metric)} atstumas"
+    elif algorithm == 'agnes':
+        d = pdist(X, metric='euclidean')
+        D = squareform(d)
+        labels = fcluster(linkage(d, method='ward'), t=k, criterion='maxclust') - 1
+        params = f"k={k}, ward jungimas"
+    elif algorithm == 'dbscan':
+        D = euclidean_matrix(X)
+        eps = knee_eps(D, min_samples)[0]
+        labels = DBSCAN(eps=eps, min_samples=min_samples, metric='precomputed').fit_predict(D)
+        params = f"min_samples={min_samples}, eps={eps:.3g}"
+    else:
+        raise ValueError(f"Nežinomas algoritmas: {algorithm}")
+    return labels, D, params
+
+
+def algorithms_comparison(df, y, k=2, spaces=COMPARISON_SPACES,
+                          algorithms=('kmedoids', 'agnes', 'dbscan'), perplexity=30,
+                          random_state=0, outliers=None, out_dir='exports/palyginimas',
+                          tsne_cache_original='exports/klasterizavimas_pradineje_erdveje/tsne_cache',
+                          tsne_cache_reduced='exports/klasterizavimas_sumazintoje_erdveje/tsne_cache'):
+    """
+    k-medoids, AGNES ir DBSCAN palyginimas pradinėje ir sumažintose erdvėse.
+    t-SNE žemėlapiai imami iš 3 ir 5 skyrių talpyklų (jei jų nėra – apskaičiuojami ten pat),
+    kad nereikėtų iš naujo skaičiuoti lėto 12D t-SNE.
+    Išsaugoma:
+      - palyginimas.png – eilutės: algoritmai; stulpeliai: pradinė, PCA d=12, PCA d=2 (PCA
+        vizualizacija) ir pradinė, t-SNE d=12, t-SNE d=2 (t-SNE vizualizacija);
+      - palyginimas_matai.csv – vidiniai matai, išoriniai matai lyginant su tikrosiomis klasėmis
+        ir su to paties algoritmo rezultatu pradinėje erdvėje (atskaita), sutampantys taškai;
+      - algoritmu_sutapimas.csv – algoritmų tarpusavio sutapimas kiekvienoje erdvėje.
+    Grąžina (matų lentelė, žymių žodynas {(algoritmas, erdvė): žymės}).
+    """
+    assert spaces[0][0] == 'original', "Pradinė erdvė turi būti pirma (atskaita)"
+    rows, labelings, space_names = [], {}, []
+    panels = {alg: {'pca': [], 'tsne': []} for alg in algorithms}
+
+    for method, d, params in spaces:
+        if method == 'original':
+            space = 'Pradinė erdvė'
+            X = robust_scale(df, list(df.columns)).values
+            Zp, xl, yl = pca_embedding(X, random_state)
+            Zt = tsne_embedding(euclidean_matrix(X), perplexity, random_state,
+                                cache_dir=tsne_cache_original)
+            views = [('pca', Zp, xl, yl, f"{space} (PCA)"), ('tsne', Zt, 't-SNE 1', 't-SNE 2', f"{space} (t-SNE)")]
+        elif method == 'pca':
+            space = f"PCA d={d}"
+            X, evr = pca_reduce(df, d, random_state)
+            views = [('pca', X[:, :2], f"PC1 ({evr[0] * 100:.1f} %)", f"PC2 ({evr[1] * 100:.1f} %)", space)]
+        else:
+            space = f"t-SNE d={d}"
+            X, _ = tsne_reduce(df, d, perplexity, random_state, cache_dir=tsne_cache_reduced)
+            Z = X if d == 2 else tsne_reduce(df, 2, perplexity, random_state, cache_dir=tsne_cache_reduced)[0]
+            views = [('tsne', Z, 't-SNE 1', 't-SNE 2', space)]
+        space_names.append(space)
+
+        for alg in algorithms:
+            labels, D, ptxt = cluster_in_space(X, alg, k, metric=params.get('kmedoids', 'euclidean'),
+                                               min_samples=params.get('dbscan', 28),
+                                               random_state=random_state)
+            labelings[(alg, space)] = labels
+            res = evaluate_clustering(X, labels, y, f"{ALGORITHM_NAMES[alg]}, {space}", D=D)
+            ref = labelings[(alg, 'Pradinė erdvė')]
+            m, share = matched_points(ref, labels)
+            rows.append({'Algoritmas': ALGORITHM_NAMES[alg], 'Erdvė': space, 'Parametrai': ptxt,
+                         'klasteriai': res['klasteriai'], 'triukšmas': res['triukšmas'],
+                         'Silhouette': res['Silhouette'], 'Calinski-Harabasz': res['Calinski-Harabasz'],
+                         'Davies-Bouldin': res['Davies-Bouldin'],
+                         'Jaccard (klasės)': res['Jaccard'], 'ARI (klasės)': res['ARI'],
+                         'NMI (klasės)': res['NMI'],
+                         'Jaccard (atskaita)': pair_jaccard_score(ref, labels),
+                         'ARI (atskaita)': adjusted_rand_score(ref, labels),
+                         'NMI (atskaita)': normalized_mutual_info_score(ref, labels),
+                         'Sutampantys taškai': m, 'Sutampančių dalis %': round(100 * share, 1)})
+            for kind, Z, xl, yl, title in views:
+                panels[alg][kind].append(dict(Z=Z, labels=labels, title=f"{ALGORITHM_NAMES[alg]}: {title}",
+                                              xlabel=xl, ylabel=yl, outliers=outliers))
+
+    all_panels = [p for alg in algorithms for p in panels[alg]['pca'] + panels[alg]['tsne']]
+    ncols = len(panels[algorithms[0]]['pca']) + len(panels[algorithms[0]]['tsne'])
+    plot_panels(all_panels, f"Klasterizavimo algoritmų palyginimas (k={k}): kairėje – PCA, dešinėje – "
+                            f"t-SNE vizualizacija (perplexity={perplexity})",
+                f"{out_dir}/palyginimas.png", ncols=ncols)
+
+    tab = pd.DataFrame(rows)
+    os.makedirs(out_dir, exist_ok=True)
+    tab.to_csv(f"{out_dir}/palyginimas_matai.csv", index=False)
+    print(tab.round(4).to_string(index=False))
+
+    # Algoritmų tarpusavio sutapimas kiekvienoje erdvėje
+    pair_rows = []
+    for space in space_names:
+        for i, a in enumerate(algorithms):
+            for b in algorithms[i + 1:]:
+                la, lb = labelings[(a, space)], labelings[(b, space)]
+                m, share = matched_points(la, lb)
+                pair_rows.append({'Erdvė': space,
+                                  'Algoritmai': f"{ALGORITHM_NAMES[a]} – {ALGORITHM_NAMES[b]}",
+                                  'ARI': adjusted_rand_score(la, lb),
+                                  'NMI': normalized_mutual_info_score(la, lb),
+                                  'Sutampantys taškai': m, 'Sutampančių dalis %': round(100 * share, 1)})
+    pairs = pd.DataFrame(pair_rows)
+    pairs.to_csv(f"{out_dir}/algoritmu_sutapimas.csv", index=False)
+    print(pairs.round(4).to_string(index=False))
+    return tab, labelings
+
+
+def cluster_profiles(df, y, labelings, outliers=None, top=10, out_dir='exports/palyginimas'):
+    """
+    Klasterių aprašomosios statistikos originaliais (nenormuotais, tik išskirtys apribotos)
+    vienetais. labelings – {pavadinimas: žymės}.
+    Kiekvienai grupei (klasteriui ir DBSCAN triukšmui): dydis, tikrųjų klasių ir objektų su
+    išskirtimis dalys, kiekvieno požymio mediana. Požymių skirtumams vaizduoti naudojama
+    robust z reikšmė: (grupės mediana − visos aibės mediana) / IQR.
+    Išsaugo klasteriu_sudetis.csv, klasteriu_medianos.csv ir klasteriu_profiliai.png
+    (top požymių, labiausiai skiriančių grupes, robust z reikšmės).
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    y_arr = np.asarray(y)
+    out_arr = np.asarray(outliers, dtype=bool) if outliers is not None else None
+    med_all = df.median()
+    iqr_all = (df.quantile(0.75) - df.quantile(0.25)).replace(0, np.nan)
+
+    comp_rows, med_rows = [], []
+    fig, axes = plt.subplots(1, len(labelings), figsize=(6 * len(labelings), 5.5), squeeze=False)
+    for ax, (name, labels) in zip(axes.flat, labelings.items()):
+        labels = np.asarray(labels)
+        z = {}
+        for g in sorted(np.unique(labels)):
+            m = labels == g
+            gname = 'Triukšmas' if g == -1 else f"Klasteris {g}"
+            row = {'Suskirstymas': name, 'Grupė': gname, 'n': int(m.sum())}
+            for cl in sorted(np.unique(y_arr)):
+                row[f"{cl}, %"] = round(100 * (y_arr[m] == cl).mean(), 1)
+            if out_arr is not None:
+                row['su išskirtimis, %'] = round(100 * out_arr[m].mean(), 1)
+            comp_rows.append(row)
+            med = df[m].median()
+            med_rows.append({'Suskirstymas': name, 'Grupė': gname, 'n': int(m.sum()), **med.to_dict()})
+            z[gname] = (med - med_all) / iqr_all
+        zdf = pd.DataFrame(z)
+        spread = zdf.max(axis=1) - zdf.min(axis=1)
+        top_f = spread.sort_values(ascending=False).index[:top]
+        zdf.loc[top_f[::-1]].plot.barh(ax=ax, width=0.8)
+        ax.axvline(0, color='black', linewidth=0.8)
+        ax.set_title(name)
+        ax.set_xlabel('(grupės mediana − aibės mediana) / IQR')
+        ax.grid(axis='x', alpha=0.3)
+        ax.legend(fontsize=8)
+    fig.suptitle(f"Klasterių profiliai: {top} labiausiai grupes skiriančių požymių")
+    fig.tight_layout()
+    fig.savefig(f"{out_dir}/klasteriu_profiliai.png", dpi=150)
+    plt.close(fig)
+
+    comp = pd.DataFrame(comp_rows)
+    comp.to_csv(f"{out_dir}/klasteriu_sudetis.csv", index=False)
+    pd.DataFrame(med_rows).to_csv(f"{out_dir}/klasteriu_medianos.csv", index=False)
+    print(comp.to_string(index=False))
+    return comp
 
 
 if __name__ == '__main__':
@@ -967,10 +1484,13 @@ if __name__ == '__main__':
     # 3 skyrius
     kmedoids_original_space(df_out, y, k=2, outliers=outliers)
     agnes_original_space(df_out, y, k=2, outliers=outliers)
+    dbscan_original_space(df_out, y, outliers=outliers)
+    dbscan_eps_scan(df_out, min_samples=28)
 
     # 4 skyrius
     kmedoids_stability(df_out, k=2, n_runs=10)
     agnes_stability(df_out, k=2, n_runs=10, method='ward')
+    dbscan_stability(df_out, min_samples=28, n_runs=10)
 
     # 5 skyrius
     pca_dims = pca_dimension_analysis(df_out)
@@ -981,5 +1501,21 @@ if __name__ == '__main__':
     kmedoids_reduced_space(df_out, y, d=2, k=2, method='tsne', perplexity=30, outliers=outliers)
     kmedoids_comparison(df_out, y, k=2, outliers=outliers)
 
+    agnes_reduced_space(df_out, y, d=12, k=2, method='pca', outliers=outliers)
+    agnes_reduced_space(df_out, y, d=2, k=2, method='pca', outliers=outliers)
+    agnes_reduced_space(df_out, y, d=12, k=2, method='tsne', perplexity=30, outliers=outliers)
+    agnes_reduced_space(df_out, y, d=2, k=2, method='tsne', perplexity=30, outliers=outliers)
+    agnes_comparison(df_out, y, k=2, outliers=outliers)
+
+    for method, d in (('pca', 12), ('pca', 2), ('tsne', 12), ('tsne', 2)):
+        dbscan_reduced_space(df_out, y, d=d, method=method, outliers=outliers)
+
     # 6 skyrius
+    _, labelings = algorithms_comparison(df_out, y, k=2, outliers=outliers)
+    cluster_profiles(df_out, y, {
+        'k-medoids, pradinė erdvė': labelings[('kmedoids', 'Pradinė erdvė')],
+        'AGNES (ward), pradinė erdvė': labelings[('agnes', 'Pradinė erdvė')],
+        'DBSCAN, pradinė erdvė': labelings[('dbscan', 'Pradinė erdvė')],
+        'AGNES (ward), t-SNE d=2': labelings[('agnes', 't-SNE d=2')],
+    }, outliers=outliers)
 
